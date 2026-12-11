@@ -1,9 +1,9 @@
 /* js/soul_agent.js
- * Exact-matchup checkpoint & 18x18-capacity Matrix (data/matrix/matrix_r0_vs_r0.json .. r17_vs_r17.json) storage.
+- Exact-matchup checkpoint & 18x18-capacity Matrix (data/matrix/matrix_r0_vs_r0.json .. r17_vs_r17.json) storage.
  *
- * Build: v5-state256-action17
- * Matrix: v8-18slot-dynamic-roster (IndexedDB + data/matrix/ Persistence)
- * Patch: charge1-reset1
+- Build: v5-state256-action17
+- Matrix: v8-18slot-dynamic-roster (IndexedDB + data/matrix/ Persistence)
+- Patch: charge1-reset1
  */
 
 // Lift 5MB localStorage barrier into Unlimited Temp RAM
@@ -110,6 +110,7 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
   let storageWarning = "";
   let idbOpenPromise = null;
   let pendingIdbWrite = Promise.resolve();
+  let idbWriteTimer = null;
 
   const warnings = [];
 
@@ -731,12 +732,14 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
     return restored;
   }
 
-  function writeToIndexedDB(payloadSnapshot) {
+  function executeIdbPut() {
     pendingIdbWrite = pendingIdbWrite
       .catch(() => {})
       .then(async () => {
         const db = await openIndexedDB();
         if (!db) return false;
+
+        const payloadSnapshot = serializeStorePayload();
 
         return new Promise(resolve => {
           try {
@@ -751,6 +754,24 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
           }
         });
       });
+
+    return pendingIdbWrite;
+  }
+
+  function writeToIndexedDB(immediate = false) {
+    if (idbWriteTimer) {
+      clearTimeout(idbWriteTimer);
+      idbWriteTimer = null;
+    }
+
+    if (immediate) {
+      return executeIdbPut();
+    }
+
+    idbWriteTimer = setTimeout(() => {
+      idbWriteTimer = null;
+      executeIdbPut();
+    }, 300);
 
     return pendingIdbWrite;
   }
@@ -779,23 +800,10 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
   }
 
   function saveToLocalStorage() {
-    const payload = serializeStorePayload();
-
-    writeToIndexedDB(clone(payload));
-
-    try {
-      const storage = g.localStorage;
-      if (!storage) {
-        storageWarning = "";
-        return;
-      }
-
-      purgeDuplicateLocalStorageKeys();
-      storage.setItem(STORAGE_KEY, JSON.stringify(payload));
-      storageWarning = "";
-    } catch (_) {
-      storageWarning = "";
-    }
+    // Debounced IndexedDB write handles full matrix persistence cleanly
+    // without blocking RAM with giant JSON.stringify() copies in localStorage/__KF_TEMP_RAM__.
+    writeToIndexedDB(false);
+    storageWarning = "";
   }
 
   function loadFromLocalStorage() {
@@ -828,9 +836,8 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
   }
 
   async function flushStorage() {
-    saveToLocalStorage();
     try {
-      await pendingIdbWrite;
+      await writeToIndexedDB(true);
     } catch (_) {}
   }
 
@@ -1004,14 +1011,19 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
     };
   }
 
-  function ingestDriveMatchup(payload, expectedLearner = null, expectedOpponent = null) {
+  function ingestDriveMatchup(
+    payload,
+    expectedLearner = null,
+    expectedOpponent = null,
+    persist = true
+  ) {
     if (!payload || typeof payload !== "object") {
       return { imported: false, games: 0, steps: 0, checkpoint: null };
     }
 
     if (isRiderBundle(payload)) {
       const res = ingestRiderBundleIntoStore(payload, true);
-      saveToLocalStorage();
+      if (persist) saveToLocalStorage();
       const cp =
         expectedLearner !== null &&
         expectedLearner !== undefined &&
@@ -1060,7 +1072,7 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
         (validActive.games || 0) >= (existingAct.games || 0) ||
         (validActive.steps || 0) >= (existingAct.steps || 0)
       ) {
-        resolvedCheckpoint = setActive(validActive);
+        resolvedCheckpoint = setActive(validActive, false);
       } else {
         resolvedCheckpoint = existingAct;
       }
@@ -1084,15 +1096,19 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
         (validCandidate.games || 0) >= (existingCand.games || 0) ||
         (validCandidate.steps || 0) >= (existingCand.steps || 0)
       ) {
-        const savedCand = setCandidate(validCandidate);
+        const savedCand = setCandidate(validCandidate, false);
         if (!resolvedCheckpoint) {
-          resolvedCheckpoint = setActive(validCandidate);
+          resolvedCheckpoint = setActive(validCandidate, false);
         }
         imported = true;
         canonicalKey = key;
         bestGames = Math.max(bestGames, savedCand.games || 0);
         bestSteps = Math.max(bestSteps, savedCand.steps || 0);
       }
+    }
+
+    if (imported && persist) {
+      saveToLocalStorage();
     }
 
     return {
@@ -1122,7 +1138,7 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
           if (!response.ok) continue;
 
           const payload = await response.json();
-          const ingested = ingestDriveMatchup(payload, learner, opponent);
+          const ingested = ingestDriveMatchup(payload, learner, opponent, true);
 
           if (ingested.checkpoint) {
             const cpCopy = clone(ingested.checkpoint);
@@ -1221,7 +1237,7 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
             if (!response.ok) continue;
 
             const payload = await response.json();
-            const res = ingestDriveMatchup(payload, learnerCode, oppCode);
+            const res = ingestDriveMatchup(payload, learnerCode, oppCode, false);
             if (res.imported) {
               if (res.checkpoint) {
                 res.checkpoint.matrixFile = label;
@@ -1240,7 +1256,6 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
       Array.from({ length: Math.min(CONCURRENCY, pairs.length) }, () => worker())
     );
 
-    saveToLocalStorage();
     await flushStorage();
 
     if (typeof g.SoulTrainer?.syncHeaderPool === "function") {
@@ -1278,7 +1293,9 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
         loadFromLocalStorage();
         await loadFromIndexedDB();
 
-        if (!skipStaticMatrix()) {
+        // Only bulk-scan all 81 matrices when running inside the Trainer;
+        // normal gameplay lazy-loads the single active matchup via getSection().
+        if (!skipStaticMatrix() && g.SoulTrainer) {
           scanAllMatchupsFromRepo().catch(() => {});
         }
 
@@ -1413,7 +1430,7 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
     }
   }
 
-  function setCandidate(checkpoint) {
+  function setCandidate(checkpoint, persist = true) {
     const validation = validateCheckpoint(checkpoint);
 
     if (!validation.valid) {
@@ -1440,11 +1457,11 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
     store.candidate.matchups[validation.canonicalKey] = saved;
     store.candidate.legacy = saved;
 
-    saveToLocalStorage();
+    if (persist) saveToLocalStorage();
     return saved;
   }
 
-  function setActive(checkpoint) {
+  function setActive(checkpoint, persist = true) {
     const validation = validateCheckpoint(checkpoint);
 
     if (!validation.valid) {
@@ -1458,7 +1475,7 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
     store.active.matchups[validation.canonicalKey] = saved;
     store.active.legacy = saved;
 
-    saveToLocalStorage();
+    if (persist) saveToLocalStorage();
     return saved;
   }
 
@@ -1477,14 +1494,16 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
 
       for (const [, cp] of Object.entries(allEntries)) {
         if (!cp) continue;
-        const saved = setCandidate(cp);
-        setActive(cp);
+        const saved = setCandidate(cp, false);
+        setActive(cp, false);
         importedKeys.push(saved.canonicalKey);
       }
 
       if (importedKeys.length === 0) {
         throw new Error("Rider Matrix Bundle contained no populated matchup checkpoints.");
       }
+
+      saveToLocalStorage();
 
       return {
         isBundle: true,
@@ -1501,8 +1520,8 @@ if (typeof window !== "undefined" && !Storage.prototype.__kfRam) {
       payload?.opponentId
     ) || payload;
 
-    const single = setCandidate(normalized);
-    setActive(normalized);
+    const single = setCandidate(normalized, false);
+    setActive(normalized, true);
     return {
       isBundle: false,
       learnerCode: toCode(single.learnerId),
